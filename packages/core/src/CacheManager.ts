@@ -34,10 +34,14 @@ export interface ReactiveCacheable {
  * - Each **trigger field** carries `Field.downstreamCacheTargetIds`, listing the target ids to
  *   invalidate when that field changes.
  *
- * **Pull caches** (built-in collections, custom and recursive relations, and properties) compare their
- * stored version against `#targetVersions[targetId]` on read, skipping per-instance `Set` registration.
- * **Push caches** (reactive derived fields, references, m2ms, and async methods) register in
- * `#cachesByTargetId[targetId]`.
+ * **Pull caches** compare their stored version against `#targetVersions[targetId]` on read, so they never
+ * register in `#cachesByTargetId`. This covers built-in collections, custom and recursive relations,
+ * properties, and reactive targets without `onInvalidate`.
+ *
+ * **Push caches** register in `#cachesByTargetId[targetId]` so Joist calls `resetCache()` synchronously
+ * when a trigger field changes. Only `hasReactiveField` and `hasReactiveAsyncMethod` instances with an
+ * `onInvalidate` callback use push registration. While a relation is changing, `CacheManager` waits to call
+ * `resetCache()` until both sides are updated (see `beginDefer`).
  *
  * I.e. `Publisher.foo` has target id 5 and watches `Book.title`, so `Book.title.downstreamCacheTargetIds`
  * includes 5. Changing any book's title increments `#targetVersions[5]` and resets every registered
@@ -57,12 +61,16 @@ export class CacheManager {
   // Write-then-read: target ids with an upstream mutation waiting for recalc at `em.flush()` (see `PendingRecalcTargets`).
   // Without this, a stored value read after a mutation (i.e. `newBook(...)` then `a1.numberOfBooks.get` while
   // `a1.books` is unloaded) would stay cached on the stale value until `em.flush()` runs `recalc()`.
-  // `#pendingRecalc.has(targetId)` tells `register` that the stored value is stale so `onAnyLoad()` resets it earlier.
+  // `recordStaleRead` checks `#pendingRecalc.has(targetId)` to spot stale reads so `onAnyLoad()` resets them earlier.
   // Derived fields also check it via `isPendingRecalc()` to keep their stored value when clean.
   readonly #pendingRecalc = new PendingRecalcTargets();
-  // Subset of `#pendingRecalc` whose stored value was actually read stale (plus downstream target ids),
-  // so `onAnyLoad()` resets them once more data loads (see `register`).
+  // Target ids for derived fields that returned a stale stored value (plus downstream target ids).
+  // `onAnyLoad()` resets these targets once more data loads (see `recordStaleRead`).
   #staleTargetIds = new Set<number>();
+  // Count of `beginDefer` calls still waiting for their `endDefer`. While above zero, `#reset` holds push caches back.
+  #deferDepth = 0;
+  // Target ids whose push caches `endDefer` will reset. `undefined` when there are none.
+  #deferredTargetIds: Set<number> | undefined;
 
   /** Returns the current invalidation version for `targetId` (throws if `targetId` is out of range). */
   versionOf(targetId: number): number {
@@ -96,53 +104,47 @@ export class CacheManager {
     return this.#epoch;
   }
 
-  /**
-   * Registers a cache target under its `cacheTargetId` so Joist resets it when a trigger field for that target changes.
-   *
-   * I.e. `Author.someDerivedField` is target id 10, and we know at boot that changing `Author.firstName`
-   * invalidates target id 10, so by calling `register`, `someDerivedField` is telling us that whenever
-   * `firstName` changes (or any trigger field that invalidates target id 10), to call its `resetCache` method.
-   *
-   * Pass `storedField` (`target`'s own `Field` metadata) when a derived field falls back to caching its stored
-   * value because its `loadHint` is unloaded. If any mutation in this EM has dirtied `target`'s id (directly or
-   * transitively via `Field.downstreamCacheTargetIds`), two triggers can reset this cache and downstream
-   * `storedField.downstreamCacheTargetIds`:
-   *
-   * - A type-level mutation to an upstream trigger field (though the next read may still be missing data and
-   *   fall back to the stored value again), or
-   * - Any load of new data into the EntityManager via `CacheManager.onAnyLoad()` (so the next `.get`/`.isLoaded`
-   *   re-checks whether `loadHint` is now loaded and can calculate a fresh value; if not, it re-registers as stale).
-   *
-   * I.e. a1 gains a book while `a1.books` is unloaded:
-   *
-   * - `a1.numberOfBooks.get` returns and caches its stored value, 1, passing `Author.numberOfBooks` as `storedField`.
-   * - `a1.commentParentInfo.get` reads that 1 and caches `"books=1"`. It can't tell that `numberOfBooks` is stale,
-   *   so `CacheManager.onAnyLoad()` resets it via `Author.numberOfBooks`.
-   *
-   * Once `a1.books` loads, both caches reset and recalculate with 2 books.
-   */
-  register(target: ReactiveCacheable, storedField?: Field): void {
+  /** Registers a push cache target under its `cacheTargetId` so Joist calls `resetCache()` when a trigger field changes. */
+  register(target: ReactiveCacheable): void {
     const targetId = target.cacheTargetId ?? fail(`Missing cache target id for ${target.fieldName}`);
     const set = (this.#cachesByTargetId[targetId] ??= new Set());
     if (!set.size) this.#activeTargets++;
     set.add(target);
-    if (storedField && this.#pendingRecalc.has(targetId)) {
-      this.#staleTargetIds.add(targetId);
-      if (storedField.downstreamCacheTargetIds) {
-        for (const downstream of storedField.downstreamCacheTargetIds) this.#staleTargetIds.add(downstream);
-      }
+  }
+
+  /**
+   * Marks `targetId` and downstream targets of `storedField` as stale when a mutation since the last flush
+   * might have changed `targetId`. `onAnyLoad()` then resets them once more data loads.
+   *
+   * Derived fields call this when they fall back to caching their stored value because their `loadHint` is unloaded.
+   * Downstream caches that read that stored value can't tell it is stale, so `recordStaleRead` marks
+   * `storedField.downstreamCacheTargetIds` as stale too.
+   *
+   * I.e. `a1` gains a book while `a1.books` is unloaded:
+   *
+   * - `a1.numberOfBooks.get` caches its stored value, 1, and records `Author.numberOfBooks` as stale.
+   * - `a1.commentParentInfo.get` reads that 1 and caches `"books=1"`. It can't tell that `numberOfBooks` is stale,
+   *   so `CacheManager.onAnyLoad()` resets `commentParentInfo` too via
+   *   `Author.numberOfBooks.downstreamCacheTargetIds`.
+   *
+   * Once `a1.books` loads, both caches reset and recalculate with 2 books.
+   */
+  recordStaleRead(targetId: number, storedField: Field): void {
+    if (!this.#pendingRecalc.has(targetId)) return;
+    this.#staleTargetIds.add(targetId);
+    if (storedField.downstreamCacheTargetIds) {
+      for (const downstream of storedField.downstreamCacheTargetIds) this.#staleTargetIds.add(downstream);
     }
   }
 
-  /** Returns whether any mutation since the last flush might have changed `target` (directly or transitively). */
-  isPendingRecalc(target: ReactiveCacheable): boolean {
-    const targetId = target.cacheTargetId ?? fail(`Missing cache target id for ${target.fieldName}`);
+  /** Returns whether any mutation since the last flush might have changed `targetId` (directly or transitively). */
+  isPendingRecalc(targetId: number): boolean {
     return this.#pendingRecalc.has(targetId);
   }
 
   /**
    * Increments `epoch` so `isLoaded` getters re-check cached `false` results, and resets any stale target ids
-   * registered via `register(target, storedField)`.
+   * from `recordStaleRead`.
    *
    * Call this after an entity or relation finishes loading.
    */
@@ -266,6 +268,30 @@ export class CacheManager {
     }
   }
 
+  /**
+   * Holds back `onInvalidate` callbacks while a relation updates both of its sides. Always pair with `endDefer`.
+   *
+   * Otherwise, a callback could read one side's new value and the other side's old value, and Joist would cache the
+   * result.
+   *
+   * I.e. `b1.author.set(a2)` writes the foreign key before it removes `b1` from `a1.books`. If `a1`'s callback read
+   * `a1.search` in between, Joist would calculate it from the old books. Removing `b1` from `a1.books` doesn't
+   * invalidate `a1.search` again, so `em.flush` would save the old value.
+   */
+  beginDefer(): void {
+    this.#deferDepth++;
+  }
+
+  /** Runs the callbacks held back since `beginDefer`, unless an outer relation change is still in progress. */
+  endDefer(): void {
+    if (--this.#deferDepth > 0 || !this.#deferredTargetIds) return;
+    // Detach before callbacks run, because a callback can change another relation and start its own deferral.
+    // Otherwise, that nested `endDefer` would reset these targets a second time.
+    const targetIds = this.#deferredTargetIds;
+    this.#deferredTargetIds = undefined;
+    this.#reset(targetIds);
+  }
+
   /** Bumps versions for `targetIds` and resets active push caches. */
   #invalidateTargets(targetIds: readonly number[]): void {
     if (this.#activeTargets) {
@@ -292,7 +318,7 @@ export class CacheManager {
   }
 
   /**
-   * Bumps all pull-cache versions for `targetIds`, then resets any active push caches.
+   * Bumps all pull-cache versions for `targetIds`, then resets any active push caches (or leaves them to `endDefer`).
    *
    * Finishes resetting all targets before rethrowing the first callback error so a throw cannot leave later targets stale.
    */
@@ -300,6 +326,13 @@ export class CacheManager {
     // Bump all pull-cache versions before running push-cache callbacks.
     // Otherwise an `onInvalidate` callback reading a higher-id pull cache (like `hasReactiveProperty`) would see stale data.
     for (const targetId of targetIds) this.#targetVersions[targetId]++;
+    if (this.#deferDepth > 0) {
+      // Leave the push caches for `endDefer`, because their callbacks could read a half-changed relation.
+      // `endDefer` calls us again with these ids. That second bump clears any value that Joist cached mid-change.
+      this.#deferredTargetIds ??= new Set();
+      for (const targetId of targetIds) this.#deferredTargetIds.add(targetId);
+      return;
+    }
     let firstFailure: { error: unknown } | undefined;
     for (const targetId of targetIds) {
       const caches = this.#cachesByTargetId[targetId];
@@ -342,8 +375,8 @@ function union<T>(items: Iterable<T>, getTargetIds: (item: T) => readonly number
  * for O(1) lookup (CacheManager's type-level, transitive counterpart to `ReactionsManager.dirtyFields`).
  *
  * Normally `em.flush()` would eventually recalculate these targets and invalidate their caches via `setField`.
- * Tracking them here lets `register(target, storedField)` recognize when a pre-flush stored fallback read is
- * already stale, so `onAnyLoad()` resets it as soon as its missing data loads instead of waiting for `em.flush()`.
+ * Tracking them here lets `recordStaleRead` spot when a derived field caches a stale stored value before `em.flush()`.
+ * `onAnyLoad()` can then reset that cache as soon as its missing data loads, instead of waiting for `em.flush()`.
  *
  * On the hot write path (`setField`), `add` stores the precomputed `Field.downstreamCacheTargetIds` array
  * reference directly in `#lists` without iterating it. Repeated writes to the same field skip immediately

@@ -200,22 +200,28 @@ export class OneToOneReferenceImpl<T extends Entity, U extends Entity>
       }
       return;
     }
-    if (this._isLoaded) {
-      if (this.loaded && !opts.percolating) {
-        this._getOtherRelation(this.loaded).set(undefined);
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      if (this._isLoaded) {
+        if (this.loaded && !opts.percolating) {
+          this._getOtherRelation(this.loaded).set(undefined);
+        }
       }
-    }
-    const { fieldLogger } = getEmInternalApi(this.entity.em);
-    fieldLogger.logSet(this.entity, this.fieldName, other);
-    this.loaded = other;
-    this._isLoaded = true;
-    // This will no-op and mark other dirty if necessary
-    if (other && !opts.percolating) {
-      this._getOtherRelation(other).set(this.entity);
-    }
-    if (!wasLoaded) {
-      // Setting an unloaded reference to its existing target no-ops on the inverse FK, so notify `CacheManager` directly.
-      getEmInternalApi(this.entity.em).cacheManager.onAnyLoad();
+      const { fieldLogger } = getEmInternalApi(this.entity.em);
+      fieldLogger.logSet(this.entity, this.fieldName, other);
+      this.loaded = other;
+      this._isLoaded = true;
+      // This will no-op and mark other dirty if necessary
+      if (other && !opts.percolating) {
+        this._getOtherRelation(other).set(this.entity);
+      }
+      if (!wasLoaded) {
+        // Setting an unloaded reference to its existing target no-ops on the inverse FK, so notify `CacheManager` directly.
+        cacheManager.onAnyLoad();
+      }
+    } finally {
+      cacheManager.endDefer();
     }
   }
 

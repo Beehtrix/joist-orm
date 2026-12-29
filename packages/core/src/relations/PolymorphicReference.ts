@@ -277,49 +277,55 @@ export class PolymorphicReferenceImpl<T extends Entity, U extends Entity, N exte
 
     ensureNotDeleted(this.entity, "pending");
 
-    // Keep the entity when its tagged id cannot distinguish between sibling subtypes.
-    if (isEntity(other)) {
-      const otherMeta = getMetadata(other);
-      const hasComponentsWithSameBaseType =
-        otherMeta.baseType &&
-        this.field.components.some(
-          (component) =>
-            component.otherMetadata().baseType === otherMeta.baseType &&
-            !(other instanceof component.otherMetadata().cstr),
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      // Keep the entity when its tagged id cannot distinguish between sibling subtypes.
+      if (isEntity(other)) {
+        const otherMeta = getMetadata(other);
+        const hasComponentsWithSameBaseType =
+          otherMeta.baseType &&
+          this.field.components.some(
+            (component) =>
+              component.otherMetadata().baseType === otherMeta.baseType &&
+              !(other instanceof component.otherMetadata().cstr),
+          );
+        setField(
+          this.entity,
+          this.fieldName,
+          other.isNewEntity || hasComponentsWithSameBaseType ? other : other.idTagged,
         );
-      setField(
-        this.entity,
-        this.fieldName,
-        other.isNewEntity || hasComponentsWithSameBaseType ? other : other.idTagged,
-      );
-    } else {
-      setField(this.entity, this.fieldName, other);
-    }
-
-    if (typeof other === "string") {
-      this.loaded = undefined;
-      this._isLoaded = false;
-    } else {
-      this.loaded = other;
-      this._isLoaded = true;
-    }
-
-    // If had an existing value, remove us from its collection
-    if (previousLoaded) {
-      const prevRelation = this._getOtherRelation(previousLoaded);
-      if (prevRelation instanceof OneToManyCollection) {
-        prevRelation.removeIfLoaded(this.entity);
       } else {
-        prevRelation.set(undefined as any);
+        setField(this.entity, this.fieldName, other);
       }
-    }
-    if (other !== undefined && isEntity(other)) {
-      const newRelation = this._getOtherRelation(other);
-      if (newRelation instanceof OneToManyCollection) {
-        newRelation.add(this.entity);
+
+      if (typeof other === "string") {
+        this.loaded = undefined;
+        this._isLoaded = false;
       } else {
-        newRelation.set(this.entity);
+        this.loaded = other;
+        this._isLoaded = true;
       }
+
+      // If had an existing value, remove us from its collection
+      if (previousLoaded) {
+        const prevRelation = this._getOtherRelation(previousLoaded);
+        if (prevRelation instanceof OneToManyCollection) {
+          prevRelation.removeIfLoaded(this.entity);
+        } else {
+          prevRelation.set(undefined as any);
+        }
+      }
+      if (other !== undefined && isEntity(other)) {
+        const newRelation = this._getOtherRelation(other);
+        if (newRelation instanceof OneToManyCollection) {
+          newRelation.add(this.entity);
+        } else {
+          newRelation.set(this.entity);
+        }
+      }
+    } finally {
+      cacheManager.endDefer();
     }
   }
 

@@ -203,17 +203,23 @@ export class ManyToOneReferenceImpl<T extends Entity, U extends Entity, N extend
     const current = this.current();
     const previousId = maybeResolveToDbId(current);
     const previous = this._lookup(current);
-    const changed = setField(this.entity, this.fieldName, newId);
-    if (!changed) {
-      return;
-    }
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      const changed = setField(this.entity, this.fieldName, newId);
+      if (!changed) {
+        return;
+      }
 
-    // Preserve the ID setter's deferred read when clearing the reference. The next .get or .isLoaded
-    // reads the foreign key through current(), while .set(undefined) resolves it immediately.
-    this.#value = this._lookup(newId) ?? unloaded;
-    this.#loadPromise = undefined;
-    this._percolateRemove(previousId, previous);
-    this._percolateAdd();
+      // Preserve the ID setter's deferred read when clearing the reference. The next .get or .isLoaded
+      // reads the foreign key through current(), while .set(undefined) resolves it immediately.
+      this.#value = this._lookup(newId) ?? unloaded;
+      this.#loadPromise = undefined;
+      this._percolateRemove(previousId, previous);
+      this._percolateAdd();
+    } finally {
+      cacheManager.endDefer();
+    }
   }
 
   get idIfSet(): IdOf<U> | N | undefined {
@@ -286,14 +292,20 @@ export class ManyToOneReferenceImpl<T extends Entity, U extends Entity, N extend
     const current = this.current();
     const previousId = maybeResolveToDbId(current);
     const previous = this._lookup(current);
-    // Store the target's `DbId` in `data`, or the entity itself if it is new and has no ID yet.
-    setField(this.entity, this.fieldName, otherIsEntity ? (getDbId(other as U) ?? other) : other);
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      // Store the target's `DbId` in `data`, or the entity itself if it is new and has no ID yet.
+      setField(this.entity, this.fieldName, otherIsEntity ? (getDbId(other as U) ?? other) : other);
 
-    // An entity or undefined resolves immediately. For an ID, `_resolve` checks the identity map.
-    this.#value = this._resolve(other);
-    this.#loadPromise = undefined;
-    this._percolateRemove(previousId, previous);
-    this._percolateAdd();
+      // An entity or undefined resolves immediately. For an ID, `_resolve` checks the identity map.
+      this.#value = this._resolve(other);
+      this.#loadPromise = undefined;
+      this._percolateRemove(previousId, previous);
+      this._percolateAdd();
+    } finally {
+      cacheManager.endDefer();
+    }
   }
 
   // private impl

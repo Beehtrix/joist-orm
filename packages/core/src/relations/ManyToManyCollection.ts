@@ -142,14 +142,26 @@ export class ManyToManyCollection<T extends Entity, U extends Entity>
 
   add(other: U, percolated = false): void {
     ensureNotDeleted(this.entity);
-    this.#state = this.#state.add(other, percolated);
-    this.#resetCache();
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      this.#state = this.#state.add(other, percolated);
+      this.#resetCache();
+    } finally {
+      cacheManager.endDefer();
+    }
   }
 
   remove(other: U, percolated = false): void {
     ensureNotDeleted(this.entity, "pending");
-    this.#state = this.#state.remove(other, percolated);
-    this.#resetCache();
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      this.#state = this.#state.remove(other, percolated);
+      this.#resetCache();
+    } finally {
+      cacheManager.endDefer();
+    }
   }
 
   get isLoaded(): boolean {
@@ -175,8 +187,17 @@ export class ManyToManyCollection<T extends Entity, U extends Entity>
         const rows = getEmInternalApi(this.entity.em).joinRows(this);
         for (const added of rows.addedFor(this, this.entity)) maybeAdd(preloaded, added as U);
       }
-      this.#state = this.#state.applyLoad(preloaded);
-      getEmInternalApi(this.entity.em).cacheManager.onAnyLoad();
+      // If a caller edited this collection before it loaded, applying those edits can invalidate caches.
+      // Hold back `onInvalidate` until we've applied them all, so callbacks don't read half-applied edits.
+      // I.e. after `t1.books.set([])`, this also removes `t1` from the `tags` of each loaded book.
+      const { cacheManager } = getEmInternalApi(this.entity.em);
+      cacheManager.beginDefer();
+      try {
+        this.#state = this.#state.applyLoad(preloaded);
+        cacheManager.onAnyLoad();
+      } finally {
+        cacheManager.endDefer();
+      }
     }
   }
 
@@ -229,8 +250,14 @@ export class ManyToManyCollection<T extends Entity, U extends Entity>
 
   set(values: readonly U[]): void {
     ensureNotDeleted(this.entity);
-    this.#state = this.#state.set(values);
-    this.#resetCache();
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    cacheManager.beginDefer();
+    try {
+      this.#state = this.#state.set(values);
+      this.#resetCache();
+    } finally {
+      cacheManager.endDefer();
+    }
   }
 
   removeAll(): void {

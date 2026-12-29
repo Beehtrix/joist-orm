@@ -423,4 +423,27 @@ describe("hasAsyncMethod", () => {
     assertLoaded(author, "cachedIdsOfBooks");
     expect(author.cachedIdsOfBooks.call()).toEqual(["b:1"]);
   });
+
+  it("re-checks a reactive async method without onInvalidate only when a watched field changes", async () => {
+    // Given an author whose booksWithTitle method has cached that its dependencies are loaded
+    await insertAuthor({ first_name: "Ann" });
+    await insertBook({ author_id: 1, title: "Programming" });
+    const em = newEntityManager();
+    const author = await em.load(Author, "a:1", "booksWithTitle");
+    const book = await em.load(Book, "b:1");
+    const checkBooksLoaded = jest.spyOn(author.books, "isLoaded", "get");
+    expect(author.booksWithTitle.isLoaded).toBe(true);
+    expect(checkBooksLoaded).toHaveBeenCalledTimes(1);
+    // When an unrelated author field changes
+    author.firstName = "Annie";
+    // Then booksWithTitle keeps its cached loaded state without re-checking its books
+    expect(author.booksWithTitle.isLoaded).toBe(true);
+    expect(checkBooksLoaded).toHaveBeenCalledTimes(1);
+    // When a watched book title changes
+    book.title = "Updated";
+    // Then booksWithTitle re-checks its dependencies and returns the updated match
+    expect(author.booksWithTitle.isLoaded).toBe(true);
+    expect(checkBooksLoaded).toHaveBeenCalledTimes(2);
+    expect(author.booksWithTitle.call("Updated")).toMatchEntity([{ title: "Updated" }]);
+  });
 });

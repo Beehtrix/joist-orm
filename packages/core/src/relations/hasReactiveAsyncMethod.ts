@@ -1,4 +1,4 @@
-import type { ReactiveCacheable } from "src/CacheManager.ts";
+import type { CacheManager, ReactiveCacheable } from "src/CacheManager.ts";
 import type { Entity } from "src/Entity.ts";
 import { getEmInternalApi } from "src/EntityManager.ts";
 import { getMetadata } from "src/EntityMetadata.ts";
@@ -8,6 +8,7 @@ import { lazyField } from "src/newEntity.ts";
 import { type Reacted, type ReactiveHint, convertToLoadHint } from "src/reactivity/reactiveHints.ts";
 import { AsyncMethodM, AsyncMethodPopulateSecret } from "src/relations/AsyncMethodSymbols.ts";
 import { type AsyncMethod } from "src/relations/hasAsyncMethod.ts";
+import { fail } from "src/utils.ts";
 
 /** Creates an explicitly reactive method without memoizing results or running it during flush. */
 export function hasReactiveAsyncMethod<T extends Entity, const H extends ReactiveHint<T>, A extends unknown[], V>(
@@ -26,8 +27,12 @@ export class ReactiveAsyncMethodImpl<T extends Entity, H extends ReactiveHint<T>
   implements AsyncMethod<T, A, V>, ReactiveCacheable
 {
   [AsyncMethodM]: undefined;
+  cacheTargetId?: number;
   // Stores `true` when loaded, `cacheManager.epoch` when unloaded, or `undefined` when unchecked.
   private loaded: true | number | undefined;
+  // For pull caches (no `onInvalidate`), stores `CacheManager`'s version for `cacheTargetId` when we last synced
+  // `loaded` (-1 before the first sync). Push caches stay registered in `CacheManager`.
+  #cacheVersion = -1;
   private loadPromise: Promise<unknown> | undefined;
 
   constructor(
@@ -82,12 +87,12 @@ export class ReactiveAsyncMethodImpl<T extends Entity, H extends ReactiveHint<T>
   }
 
   get isLoaded(): boolean {
+    const cacheManager = this.#syncCache();
     if (this.loaded === true) return true;
-    const { cacheManager } = getEmInternalApi(this.entity.em);
     if (this.loaded === cacheManager.epoch) return false;
     if (isLoaded(this.entity, this.loadHint)) {
       this.loaded = true;
-      cacheManager.register(this);
+      if (this.onInvalidate) cacheManager.register(this);
       return true;
     }
     this.loaded = cacheManager.epoch;
@@ -105,5 +110,22 @@ export class ReactiveAsyncMethodImpl<T extends Entity, H extends ReactiveHint<T>
   get loadHint() {
     const meta = getMetadata(this.entity);
     return (meta.config.__data.cachedReactiveLoadHints[this.fieldName] ??= convertToLoadHint(meta, this.reactiveHint));
+  }
+
+  /** Clears `loaded` on pull caches when `CacheManager` advances past `#cacheVersion`. */
+  #syncCache(): CacheManager {
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    // Push caches rely on `CacheManager.register` instead of version checks.
+    // Otherwise, clearing `loaded` here while another `onInvalidate` callback reads us would make
+    // `resetCache()`'s `if (this.loaded !== true) return;` guard skip our `onInvalidate`.
+    if (!this.onInvalidate) {
+      const targetId = this.cacheTargetId ?? fail(`Missing cache target id for ${this.fieldName}`);
+      const version = cacheManager.versionOf(targetId);
+      if (this.#cacheVersion !== version) {
+        this.loaded = undefined;
+        this.#cacheVersion = version;
+      }
+    }
+    return cacheManager;
   }
 }

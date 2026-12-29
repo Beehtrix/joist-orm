@@ -1,4 +1,4 @@
-import { getEmInternalApi, noValue } from "joist-orm";
+import { type Loaded, getEmInternalApi, noValue } from "joist-orm";
 import {
   insertAuthor,
   insertAuthorToTag,
@@ -23,6 +23,7 @@ import {
   BookRange,
   BookReview,
   Comment,
+  type EntityManager,
   Image,
   Publisher,
   Tag,
@@ -607,6 +608,29 @@ describe("ReactiveField", () => {
       expect(author.numberOfPublicReviews2.get).toBe(0);
     });
 
+    it("recalculates stale upstream and downstream fields without onInvalidate once missing data loads", async () => {
+      // Given an author with a stored count of public reviews and a review whose comment is unloaded
+      await insertAuthor({ first_name: "a1", age: 30, graduated: new Date() });
+      await update("authors", { id: 1, numberOfPublicReviews2: 1 });
+      await insertBook({ author_id: 1, title: "b1" });
+      await insertBookReview({ book_id: 1, rating: 5, is_public: true, is_test: false });
+      await insertComment({ parent_book_review_id: 1, text: "great book" });
+      const em = newEntityManager();
+      const author = await em.load(Author, "a:1", { books: "reviews" });
+      const review = author.books.get[0].reviews.get[0];
+      const comment = await em.load(Comment, "comment:1");
+      // And the comment changes to a test comment while the review's comment relation is unloaded
+      comment.text = "Test";
+      // And both the upstream review flag and downstream author count cache their stale stored values
+      expect(review.isTest.get).toBe(false);
+      expect(author.numberOfPublicReviews2.get).toBe(1);
+      // When the review loads its comment
+      await review.comment.load();
+      // Then both derived fields discard their stale stored values and recalculate
+      expect(review.isTest.get).toBe(true);
+      expect(author.numberOfPublicReviews2.get).toBe(0);
+    });
+
     it("recalculates a dependent field even if onInvalidate reads it while a ReactiveReference loads", async () => {
       // Given a publisher with a stored list of favorite titles, whose author's favorite book isn't loaded
       await insertPublisher({ name: "p1" });
@@ -938,6 +962,171 @@ describe("ReactiveField", () => {
       { id: 1, number_of_books: 1 },
       { id: 2, number_of_books: 0 },
     ]);
+  });
+
+  describe("when a relation change triggers onInvalidate", () => {
+    it("saves the previous author's latest search after a book moves to another author", async () => {
+      // Given a1 has two books, and a2 has none
+      await insertAuthor({ first_name: "a1", number_of_books: 2, search: "a:1 a1 b1 b2" });
+      await insertAuthor({ first_name: "a2", number_of_books: 0, search: "a:2 a2" });
+      await insertBook({ title: "b1", author_id: 1 });
+      await insertBook({ title: "b2", author_id: 1 });
+      const em = newEntityManager();
+      const [a1, a2] = await em.loadAll(Author, ["a:1", "a:2"], "books");
+      const [b1] = a1.books.get;
+      // And a1's onInvalidate reads a1's search
+      expect(a1.numberOfBooks.get).toBe(2);
+      a1.transientFields.onNumberOfBooksInvalidate = () => void a1.search.get;
+      // When b1 moves to a2
+      b1.author.set(a2);
+      // Then a1's search leaves out b1
+      expect(a1.search.get).toBe("a:1 a1 b2");
+      // When we flush
+      await em.flush();
+      // Then a1 still leaves out b1, in memory and in the database
+      expect(a1.search.get).toBe("a:1 a1 b2");
+      expect(await select("authors")).toMatchObject([
+        { id: 1, number_of_books: 1, search: "a:1 a1 b2" },
+        { id: 2, number_of_books: 1, search: "a:2 a2 b1" },
+      ]);
+    });
+
+    it("saves the new author's latest search after a book's author id changes", async () => {
+      // Given a1 has one book, and a2 has none
+      await insertAuthor({ first_name: "a1", number_of_books: 1, search: "a:1 a1 b1" });
+      await insertAuthor({ first_name: "a2", number_of_books: 0, search: "a:2 a2" });
+      await insertBook({ title: "b1", author_id: 1 });
+      const em = newEntityManager();
+      const [a1, a2] = await em.loadAll(Author, ["a:1", "a:2"], "books");
+      const [b1] = a1.books.get;
+      // And a2's onInvalidate reads a2's search
+      expect(a2.numberOfBooks.get).toBe(0);
+      a2.transientFields.onNumberOfBooksInvalidate = () => void a2.search.get;
+      // When b1 moves to a2 by id
+      b1.author.id = a2.id;
+      // Then a2's search includes b1
+      expect(a2.search.get).toBe("a:2 a2 b1");
+      // When we flush
+      await em.flush();
+      // Then a2 still includes b1, in memory and in the database
+      expect(a2.search.get).toBe("a:2 a2 b1");
+      expect(await select("authors")).toMatchObject([
+        { id: 1, number_of_books: 0, search: "a:1 a1" },
+        { id: 2, number_of_books: 1, search: "a:2 a2 b1" },
+      ]);
+    });
+
+    it("updates both sides of a many-to-one even if onInvalidate throws", async () => {
+      // Given a1 has one book, and a2 has none
+      await insertAuthor({ first_name: "a1", number_of_books: 1 });
+      await insertAuthor({ first_name: "a2", number_of_books: 0 });
+      await insertBook({ title: "b1", author_id: 1 });
+      const em = newEntityManager();
+      const [a1, a2] = await em.loadAll(Author, ["a:1", "a:2"], { books: "author" });
+      const [b1] = a1.books.get;
+      // And a1's onInvalidate throws
+      expect(a1.numberOfBooks.get).toBe(1);
+      a1.transientFields.onNumberOfBooksInvalidate = () => {
+        throw new Error("Failed to clear a1's number");
+      };
+      // When b1 moves to a2
+      expect(() => b1.author.set(a2)).toThrow("Failed to clear a1's number");
+      // Then the book and both authors agree that b1 belongs to a2
+      expect(b1.author.get).toMatchEntity(a2);
+      expect(a1.books.get).toMatchEntity([]);
+      expect(a2.books.get).toMatchEntity([b1]);
+    });
+
+    it("saves the latest tags after a tag is removed from a loaded many-to-many", async () => {
+      // Given an author's book with two tags
+      const { em, author, b1, t1 } = await loadAuthorWithTaggedBook();
+      // When t1 is removed from the book
+      b1.tags.remove(t1);
+      // Then the author's tags leave out t1
+      expect(author.tagsOfAllBooks.get).toBe("t2");
+      // When we flush
+      await em.flush();
+      // Then the database leaves out t1 too
+      expect(await select("authors")).toMatchObject([{ tags_of_all_books: "t2" }]);
+    });
+
+    it("saves the latest tags after a loaded many-to-many is set to fewer tags", async () => {
+      // Given an author's book with two tags
+      const { em, author, b1, t2 } = await loadAuthorWithTaggedBook();
+      // When the book's tags are set to only t2
+      b1.tags.set([t2]);
+      // Then the author's tags leave out t1
+      expect(author.tagsOfAllBooks.get).toBe("t2");
+      // When we flush
+      await em.flush();
+      // Then the database leaves out t1 too
+      expect(await select("authors")).toMatchObject([{ tags_of_all_books: "t2" }]);
+    });
+
+    it("saves the latest tags after an unloaded many-to-many is cleared and then loaded", async () => {
+      // Given an author's book with two tags
+      const { em, author, t1 } = await loadAuthorWithTaggedBook();
+      // And we clear t1's books before loading them
+      t1.books.set([]);
+      // When t1's books load, and Joist finds that b1 no longer has t1
+      await t1.books.load();
+      // Then the author's tags leave out t1
+      expect(author.tagsOfAllBooks.get).toBe("t2");
+      // When we flush
+      await em.flush();
+      // Then the database leaves out t1 too
+      expect(await select("authors")).toMatchObject([{ tags_of_all_books: "t2" }]);
+    });
+
+    it("saves the previous author's latest comments after a comment moves to another book", async () => {
+      // Given a1's book has two comments, and a2's book has none
+      await insertAuthor({ first_name: "a1" });
+      await insertAuthor({ first_name: "a2" });
+      await insertBook({ title: "b1", author_id: 1 });
+      await insertBook({ title: "b2", author_id: 2 });
+      await insertComment({ text: "c1", parent_book_id: 1 });
+      await insertComment({ text: "c2", parent_book_id: 1 });
+      // And a review of a1's book
+      await insertBookReview({ book_id: 1, rating: 1 });
+      const em = newEntityManager();
+      const [a1, a2] = await em.loadAll(Author, ["a:1", "a:2"], { books: "comments" });
+      const [c1] = await em.loadAll(Comment, ["comment:1"], "parent");
+      const review = await em.load(BookReview, "br:1");
+      // And the review's onInvalidate, which runs when any comment moves, reads a1's comments
+      expect(review.isTestChain.get).toBe(false);
+      review.transientFields.onIsTestChainInvalidate = () => void a1.bookComments.get;
+      // When c1 moves to a2's book
+      c1.parent.set(a2.books.get[0]);
+      // Then a1's comments leave out c1
+      expect(a1.bookComments.get).toBe("c2");
+      // When we flush
+      await em.flush();
+      // Then the database lists only c2 for a1, and c1 for a2
+      expect(await select("authors")).toMatchObject([{ book_comments: "c2" }, { book_comments: "c1" }]);
+    });
+
+    it("replaces a one-to-one's target even if onInvalidate throws", async () => {
+      // Given a review with a comment, and a new comment
+      await insertAuthor({ first_name: "a1" });
+      await insertBook({ title: "b1", author_id: 1 });
+      await insertBookReview({ book_id: 1, rating: 1 });
+      await insertComment({ text: "c1", parent_book_review_id: 1 });
+      const em = newEntityManager();
+      const r1 = await em.load(BookReview, "br:1", "comment");
+      const c1 = await em.load(Comment, "comment:1", "parent");
+      const c2 = em.createPartial(Comment, { text: "c2" });
+      // And r1's onInvalidate throws
+      expect(r1.isTestChain.get).toBe(false);
+      r1.transientFields.onIsTestChainInvalidate = () => {
+        throw new Error("Failed to clear r1");
+      };
+      // When r1's comment is replaced
+      expect(() => r1.comment.set(c2)).toThrow("Failed to clear r1");
+      // Then r1 and both comments agree that r1's comment is c2
+      expect(r1.comment.get).toMatchEntity(c2);
+      expect(c1.parent.get).toBeUndefined();
+      expect(await c2.parent.load()).toMatchEntity({ id: "br:1" });
+    });
   });
 
   describe("dirty tracking", () => {
@@ -1410,4 +1599,51 @@ describe("ReactiveField", () => {
     expect(small.favoriteAuthorName.get).toBe("Ann");
     expect(large.favoriteAuthorName.get).toBe("Dan");
   });
+
+  it("recalculates and flushes a field without onInvalidate after a second edit invalidates its cache", async () => {
+    // Given a persisted book and an author whose search field has no onInvalidate callback
+    await insertAuthor({ first_name: "a1" });
+    await insertBook({ title: "b1", author_id: 1 });
+    const em = newEntityManager();
+    const author = await em.load(Author, "a:1", "books");
+    const book = author.books.get[0];
+    // And we edit the book's title and read author.search so it caches the calculated text
+    book.title = "b2";
+    expect(author.search.get).toBe("a:1 a1 b2");
+    // When the book's title changes again and we flush without reading search first
+    book.title = "b3";
+    await em.flush();
+    // Then Joist recalculates and saves the latest search text
+    const [row] = await select("authors");
+    expect(row.search).toBe("a:1 a1 b3");
+    expect(author.search.get).toBe("a:1 a1 b3");
+  });
 });
+
+/** Loads an author whose only book has tags t1 and t2, and whose `onInvalidate` reads `tagsOfAllBooks`. */
+async function loadAuthorWithTaggedBook(): Promise<{
+  em: EntityManager;
+  author: Author;
+  b1: Loaded<Book, { author: {}; tags: {} }>;
+  t1: Tag;
+  t2: Tag;
+}> {
+  await insertAuthor({ first_name: "a1" });
+  await insertBook({ title: "b1", author_id: 1 });
+  await insertTag({ id: 1, name: "t1" });
+  await insertTag({ id: 2, name: "t2" });
+  await insertBookToTag({ book_id: 1, tag_id: 1 });
+  await insertBookToTag({ book_id: 1, tag_id: 2 });
+  const em = newEntityManager();
+  const author = await em.load(Author, "a:1", { taggedBooksWithTitle: {}, books: ["author", "tags"] });
+  // The `onInvalidate` for `taggedBooksWithTitle` calls `clear`, so this override runs our reads inside the callback
+  author.transientFields.taggedBooks.clear = () => {
+    // Joist calls `onInvalidate` again only after `call` has loaded a new result
+    author.taggedBooksWithTitle.call("b1", "t1");
+    void author.tagsOfAllBooks.get;
+  };
+  author.taggedBooksWithTitle.call("b1", "t1");
+  const [b1] = author.books.get;
+  const [t1, t2] = b1.tags.get;
+  return { em, author, b1, t1, t2 };
+}

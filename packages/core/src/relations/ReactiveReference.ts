@@ -1,5 +1,5 @@
 import { getDbId } from "src/BaseEntity.ts";
-import type { ReactiveCacheable } from "src/CacheManager.ts";
+import type { CacheManager } from "src/CacheManager.ts";
 import { type Entity } from "src/Entity.ts";
 import type { IdOf } from "src/EntityManager.ts";
 import { checkBeforeGetField, getFieldByMetadata, isFieldSet, setField } from "src/fields.ts";
@@ -123,14 +123,18 @@ export class ReactiveReferenceImpl<
   N extends never | undefined,
 >
   extends AbstractRelationImpl<T, U>
-  implements ReactiveReference<T, U, N>, ReactiveCacheable
+  implements ReactiveReference<T, U, N>
 {
+  cacheTargetId?: number;
   readonly #field: ManyToOneField;
   #loaded: U | N | typeof notLoaded = notLoaded;
   // Stores `true` when `loadHint` has fresh values, `cacheManager.epoch` when not, or `undefined` before checking.
   #hintLoaded: true | number | undefined = undefined;
   // Tracks whether `#loaded` holds a cached `"stored"` or `"calculated"` entity; see `ReactiveFieldImpl.#cacheState`.
   #cacheState: false | "stored" | "calculated" = false;
+  // Stores `CacheManager`'s version for `cacheTargetId` when we last synced `#hintLoaded`, `#cacheState`,
+  // and subclass state (`AsyncReactiveReferenceImpl.#isRecalced`), or -1 before the first sync.
+  #cacheVersion = -1;
   #loadPromise: Promise<U | N> | undefined;
   // Separate from `#loadPromise`, so a recalc doesn't reuse an in-flight load of our stored value
   #recalcPromise: Promise<U | N> | undefined;
@@ -203,11 +207,13 @@ export class ReactiveReferenceImpl<
     return (this.#recalcPromise ??= this.entity.em
       .populate(this.entity, { hint: this.loadHint, forceReload: opts?.forceReload })
       .then(() => {
+        // Sync before setting `#hintLoaded = true` because `populate`'s `onAnyLoad` calls can advance our version.
+        // Otherwise `_doGet`'s `syncCache()` would see the mismatch and clear `#hintLoaded`.
+        const cacheManager = this.syncCache();
         this.#hintLoaded = true;
-        const { cacheManager } = getEmInternalApi(this.entity.em);
-        cacheManager.register(this);
-        // Go through `_doGet` so that `setField` stores our latest value before notifying waiting caches
+        // Go through `_doGet` so `setField` stores our latest value before `onAnyLoad()` notifies waiting caches.
         const result = this._doGet(opts?.withDeleted === true, true);
+        // Run `onAnyLoad()` last so stale-read resets or `onInvalidate` callbacks can still invalidate this version.
         cacheManager.onAnyLoad();
         return result;
       })
@@ -237,19 +243,33 @@ export class ReactiveReferenceImpl<
   /** Whether `loadHint` is loaded with fresh values so we can recalculate synchronously. */
   private _isHintLoaded(): boolean {
     if (!this.canRecalcSynchronously) return false;
+    const cacheManager = this.syncCache();
     if (this.#hintLoaded === true) return true;
-    const { cacheManager } = getEmInternalApi(this.entity.em);
     if (this.#hintLoaded === cacheManager.epoch) return false;
     if (isLoadedForRecalc(this.entity, this.loadHint)) {
       this.#hintLoaded = true;
-      cacheManager.register(this);
       return true;
     }
     this.#hintLoaded = cacheManager.epoch;
     return false;
   }
 
-  resetCache(): void {
+  protected get targetId(): number {
+    return this.cacheTargetId ?? fail(`Missing cache target id for ${this.fieldName}`);
+  }
+
+  /** Clears `#hintLoaded`, `#cacheState`, and subclass caches when `CacheManager` advances past `#cacheVersion`. */
+  protected syncCache(): CacheManager {
+    const { cacheManager } = getEmInternalApi(this.entity.em);
+    const version = cacheManager.versionOf(this.targetId);
+    if (this.#cacheVersion !== version) {
+      this.resetCache();
+      this.#cacheVersion = version;
+    }
+    return cacheManager;
+  }
+
+  protected resetCache(): void {
     this.#hintLoaded = undefined;
     this.#cacheState = false;
   }
@@ -266,7 +286,7 @@ export class ReactiveReferenceImpl<
    * only sees direct `ReactionsManager` queues, not transitive upstream mutations or read-only inputs.
    */
   protected get isPendingRecalc(): boolean {
-    return getEmInternalApi(this.entity.em).cacheManager.isPendingRecalc(this);
+    return getEmInternalApi(this.entity.em).cacheManager.isPendingRecalc(this.targetId);
   }
 
   /**
@@ -294,11 +314,11 @@ export class ReactiveReferenceImpl<
    */
   private _doGet(withDeleted: boolean, forceRecalc = false): U | N {
     ensureNotDeleted(this.entity, "pending");
-    // Reuse the cached value because `CacheManager` calls `resetCache()` when a watched field changes.
+    const cacheManager = this.syncCache();
+    // Reuse the cached value until `CacheManager` advances our target version.
     if (this.#cacheState && !forceRecalc) {
       return this._filterDeleted(this.#loaded as U | N, withDeleted);
     }
-    const { cacheManager } = getEmInternalApi(this.entity.em);
     // Merely having `loadHint` loaded in memory does not trigger a recalculation: only recalculate when
     // `forceRecalc` is true, when this field is unset on a new entity, or when a mutation might have changed
     // our target.
@@ -313,9 +333,12 @@ export class ReactiveReferenceImpl<
       }
       if (this.#loaded !== notLoaded) {
         // Keep the stored entity when dependencies haven't changed or we can't recalculate synchronously yet.
-        // Pass `this.#field` so `cacheManager.onAnyLoad()` resets this cache if a pending mutation awaits more data.
+        // Record a stale read only when `.get` can recalculate synchronously once more data loads.
+        // `AsyncReactiveReference` never recalculates from `.get`, so `onAnyLoad` shouldn't invalidate it.
         this.#cacheState = "stored";
-        cacheManager.register(this, this.canRecalcSynchronously ? this.#field : undefined);
+        if (this.canRecalcSynchronously) {
+          cacheManager.recordStaleRead(this.targetId, this.#field);
+        }
       } else {
         const noun = this.entity.isNewEntity ? "derived" : "loaded";
         throw new Error(`${this.entity}.${this.fieldName} has not been ${noun} yet`);
@@ -335,17 +358,28 @@ export class ReactiveReferenceImpl<
   }
 
   private _calculate(withDeleted: boolean): U | N {
-    const { cacheManager, isValidating } = getEmInternalApi(this.entity.em);
+    const cacheManager = this.syncCache();
+    const version = this.#cacheVersion;
+    const { isValidating } = getEmInternalApi(this.entity.em);
     const newValue = this._filterDeleted(this.fn(this.entity as any) as any, withDeleted);
     // It's cheap to set this every time we're called, i.e. even if it's not the
     // official "being called during em.flush" update (...unless we're accessing it
     // during the validate phase of `em.flush`, then skip it to avoid tripping up
     // the "cannot change entities during flush" logic.)
     if (!isValidating) {
+      // Check before `setImpl` so we only skip caching when `fn` itself mutated a trigger field;
+      // see `ReactiveFieldImpl.calculate`.
+      const wasInvalidatedByFn = cacheManager.versionOf(this.targetId) !== version;
       this.setImpl(newValue);
       this.#loaded = newValue;
-      this.#cacheState = "calculated";
-      cacheManager.register(this);
+      if (!wasInvalidatedByFn) {
+        // Sync after `setImpl` so `#cacheVersion` catches up after a self-referential reference writes to itself;
+        // see `ReactiveFieldImpl.calculate`.
+        this.syncCache();
+        this.#cacheState = "calculated";
+      } else {
+        this.#cacheState = false;
+      }
     }
     return newValue;
   }
@@ -390,17 +424,17 @@ export class ReactiveReferenceImpl<
 
   unload(): void {
     this.#loaded = notLoaded;
-    this.#hintLoaded = undefined;
-    this.#cacheState = false;
+    this.resetCache();
+    this.#cacheVersion = -1;
     this.#loadPromise = undefined;
     this.#recalcPromise = undefined;
   }
 
   import(other: ReactiveReferenceImpl<T, U, H, N>, findEntity: (e: U) => U): void {
     this.#loaded = isEntity(other.#loaded) ? findEntity(other.#loaded) : other.#loaded;
-    // Re-check `loadHint` in the receiving EM, and let the first read register with its `CacheManager`.
-    this.#hintLoaded = undefined;
-    this.#cacheState = false;
+    // Re-check `loadHint` in the receiving EM; the first read syncs with its `CacheManager`.
+    this.resetCache();
+    this.#cacheVersion = -1;
   }
 
   /** Returns the target's `DbId`, or `undefined` if the reference is unset or points to a new entity. */
