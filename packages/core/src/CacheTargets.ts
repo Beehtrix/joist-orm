@@ -2,7 +2,12 @@ import { type EntityMetadata, type Field, getBaseMeta, getMetadata, getMetadataF
 import { getLazyFields } from "src/getProperties.ts";
 import type { ReactiveTarget } from "src/reactivity/reactiveHints.ts";
 
-/** Reserved target id for pull caches that reset on every write (such as collections with an untrackable `orderBy`). */
+/**
+ * Reserved target id for pull caches that reset on every write.
+ *
+ * Covers custom and recursive relations, untracked properties, `ReactiveManyToMany` `.get` views,
+ * and collections with an untrackable `orderBy`.
+ */
 export const ANY_WRITE_TARGET_ID = 0;
 
 // Tracks the largest target count across all installed schemas in this process.
@@ -44,12 +49,10 @@ export class CacheTargets {
   readonly #direct = new Map<Field, Set<number>>();
 
   /**
-   * Assigns cache target ids for built-in collections (`o2m`, `m2m`, `m2mEnum`), except `ReactiveManyToMany`
-   * whose `cacheTargetId` tracks its reactive hint (its frozen `.get` views stay on `registerAnyWrite`).
+   * Assigns cache target ids for built-in collections (`o2m`, `m2m`, `m2mEnum`).
    *
-   * Call before `indexReactiveHint` so collections get the lowest target ids; `CacheManager` resets targets
-   * in ascending id order so `onInvalidate` callbacks that read a collection (i.e. `author.books.get` after a
-   * soft delete) don't see a stale frozen array.
+   * Skips `ReactiveManyToMany`, whose `cacheTargetId` tracks its reactive hint while its frozen
+   * `.get` views track `ANY_WRITE_TARGET_ID`.
    */
   indexCollections(metas: EntityMetadata[]): void {
     for (const meta of metas) {
@@ -217,12 +220,7 @@ export class CacheTargets {
   }
 }
 
-/**
- * Sorts target ids ascending so collections (assigned lowest) reset before reactive `onInvalidate` callbacks.
- *
- * Otherwise an `onInvalidate` callback that reads a collection (i.e. `author.books.get` after soft-deleting
- * a book) would see the stale frozen array before the collection resets.
- */
+/** Returns target ids in ascending order so installed metadata arrays stay deterministic. */
 function sorted(targetIds: Set<number>): number[] {
   return [...targetIds].sort((a, b) => a - b);
 }
