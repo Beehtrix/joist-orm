@@ -58,7 +58,7 @@ export class ReactiveManyToManyImpl<T extends Entity, U extends Entity, H extend
   readonly #field: ManyToManyField;
 
   // Stores either the loaded join-table members or the last calculated members, or `undefined` before either runs.
-  #loaded: U[] | undefined;
+  #loaded: readonly U[] | undefined;
   // Recalculation needs the old membership even when the derivation hint is already loaded.
   #isJoinTableLoaded: boolean;
   // Stores `true` when join rows are loaded and `loadHint` has fresh values, `cacheManager.epoch` when not,
@@ -400,7 +400,7 @@ export class ReactiveManyToManyImpl<T extends Entity, U extends Entity, H extend
   import(
     other: ReactiveManyToManyImpl<T, U, H>,
     _: unknown,
-    mapEntities: (e: U[] | undefined) => U[] | undefined,
+    mapEntities: (e: readonly U[] | undefined) => U[] | undefined,
   ): void {
     this.#loaded = mapEntities(other.#loaded);
     // A fork copies members, not `JoinRows`. New entities have no join rows in the DB, while persisted
@@ -421,7 +421,7 @@ export class ReactiveManyToManyImpl<T extends Entity, U extends Entity, H extend
   }
 
   /** Records loaded join-table members and notifies `CacheManager` so dependent caches can recalculate. */
-  private _markLoaded(loaded: U[]): void {
+  private _markLoaded(loaded: readonly U[]): void {
     this.#loaded = loaded;
     this.#cacheState = false;
     this.#resetViews();
