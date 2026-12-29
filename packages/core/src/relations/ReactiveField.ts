@@ -140,11 +140,10 @@ export class ReactiveFieldImpl<T extends Entity, H extends ReactiveHint<T>, V>
   }
 
   /**
-   * Loads our load hint, and calculates and stores the latest value.
-   *
-   * `ReactionsManager` calls this during `em.flush`, and `em.recalc` calls it with `forceReload`.
+   * Returns the cached value or recalculates synchronously when `loadHint` is in memory.
+   * Otherwise populates `loadHint` and returns a promise for the new value.
    */
-  async recalc(opts?: { forceReload?: boolean }): Promise<V> {
+  recalcSyncOrAsync(opts?: { forceReload?: boolean }): V | Promise<V> {
     // Keep factory-pinned values and reuse values already calculated in this EM so `.load()` and `em.flush()`
     // don't populate `loadHint` or run `fn` twice. Still recalculate when `#cacheState` is `"stored"` or `forceReload` is true.
     if (this.#cacheState === "factory-value" || (!opts?.forceReload && this.#cacheState === "calculated")) {
@@ -171,6 +170,15 @@ export class ReactiveFieldImpl<T extends Entity, H extends ReactiveHint<T>, V>
         }));
     }
     return this.calculate();
+  }
+
+  /**
+   * Loads our load hint, and calculates and stores the latest value.
+   *
+   * `ReactionsManager` calls this during `em.flush`, and `em.recalc` calls it with `forceReload`.
+   */
+  async recalc(opts?: { forceReload?: boolean }): Promise<V> {
+    return this.recalcSyncOrAsync(opts);
   }
 
   /**
@@ -331,10 +339,10 @@ class PluginReactiveField<T extends Entity, H extends ReactiveHint<T>, V> extend
     return runInTrustedContext(() => super.calculate());
   }
 
-  override async recalc(opts?: { forceReload?: boolean }): Promise<V> {
-    // Check the caller's access before loading dependencies on their behalf.
+  override recalcSyncOrAsync(opts?: { forceReload?: boolean }): V | Promise<V> {
+    // Check access here too: `calculate()` runs too late to guard cached returns or dependency inspection.
     checkBeforeGetField(this.entity, this.fieldName);
-    return super.recalc(opts);
+    return super.recalcSyncOrAsync(opts);
   }
 
   override get isLoaded(): boolean {
