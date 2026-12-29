@@ -84,7 +84,7 @@ export class CustomCollection<T extends Entity, U extends Entity>
   }
 
   get isLoaded(): boolean {
-    const cacheManager = this.#syncCache();
+    const cacheManager = this._syncCache();
     if (this.#isLoaded === true) return true;
     if (this.#isLoaded === cacheManager.epoch) return false;
     if (!this.opts.isLoaded(this.entity)) {
@@ -96,17 +96,17 @@ export class CustomCollection<T extends Entity, U extends Entity>
   }
 
   /** Clears `#isLoaded` and both cached snapshots when `CacheManager` advances past `#cacheVersion`. */
-  #syncCache(): CacheManager {
+  private _syncCache(): CacheManager {
     const { cacheManager } = getEmInternalApi(this.entity.em);
     const version = cacheManager.versionOf(ANY_WRITE_TARGET_ID);
     if (this.#cacheVersion !== version) {
-      this.#resetCache();
+      this._resetCache();
       this.#cacheVersion = version;
     }
     return cacheManager;
   }
 
-  #resetCache(): void {
+  private _resetCache(): void {
     this.#isLoaded = undefined;
     this.#get = undefined;
     this.#getWithDeleted = undefined;
@@ -131,12 +131,12 @@ export class CustomCollection<T extends Entity, U extends Entity>
           if (opts.forceReload && (wasLoaded || this.#hasBeenSet)) {
             cacheManager.invalidateAnyWrite();
           }
-          // Drop snapshots cached before or during `opts.load`, since `#syncCache` skips resetting when the version is unchanged.
-          // Run `onAnyLoad` before `#syncCache` because pending stale reads bump `ANY_WRITE_TARGET_ID`, and the next read
+          // Drop snapshots cached before or during `opts.load`, since `_syncCache` skips resetting when the version is unchanged.
+          // Run `onAnyLoad` before `_syncCache` because pending stale reads bump `ANY_WRITE_TARGET_ID`, and the next read
           // would otherwise clear `#isLoaded`.
-          this.#resetCache();
+          this._resetCache();
           cacheManager.onAnyLoad();
-          this.#syncCache();
+          this._syncCache();
           this.#isLoaded = true;
         })
         .finally(() => {
@@ -242,7 +242,7 @@ export class CustomCollection<T extends Entity, U extends Entity>
 
   private _doGet(withDeleted: boolean): readonly U[] {
     ensureNotDeleted(this.entity, "pending");
-    const cacheManager = this.#syncCache();
+    const cacheManager = this._syncCache();
     if (!this.#getWithDeleted) {
       this._ensureNewOrLoaded();
       const version = this.#cacheVersion;

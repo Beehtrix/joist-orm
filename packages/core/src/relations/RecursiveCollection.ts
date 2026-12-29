@@ -136,7 +136,7 @@ abstract class AbstractRecursiveCollectionImpl<T extends Entity, U extends Entit
 
   /** Returns whether we can traverse the entire collection without loading more relations. */
   get isLoaded(): boolean {
-    const cacheManager = this.#syncCache();
+    const cacheManager = this._syncCache();
     if (this.#loaded === true) return true;
     if (this.#loaded === cacheManager.epoch) return false;
     if (!this.isGraphLoaded()) {
@@ -148,7 +148,7 @@ abstract class AbstractRecursiveCollectionImpl<T extends Entity, U extends Entit
   }
 
   /** Clears `#loaded` and both cached snapshots when `CacheManager` advances past `#cacheVersion`. */
-  #syncCache(): CacheManager {
+  private _syncCache(): CacheManager {
     const { cacheManager } = getEmInternalApi(this.entity.em);
     const version = cacheManager.versionOf(ANY_WRITE_TARGET_ID);
     if (this.#cacheVersion !== version) {
@@ -170,17 +170,17 @@ abstract class AbstractRecursiveCollectionImpl<T extends Entity, U extends Entit
 
   /** Marks the recursive graph as loaded after `load()` finishes and drops any earlier snapshots. */
   protected markLoaded(): void {
-    // Drop snapshots cached before or during `load()`, since `#syncCache` skips resetting when the version is unchanged.
+    // Drop snapshots cached before or during `load()`, since `_syncCache` skips resetting when the version is unchanged.
     this.resetCache();
     // Sync `#cacheVersion` after `load()`'s `onAnyLoad` calls so the next read does not clear `#loaded`.
-    this.#syncCache();
+    this._syncCache();
     this.#loaded = true;
   }
 
   /** Returns the members of the recursive collection, optionally including deleted entities. */
   protected read(withDeleted: boolean): U[] {
     ensureNotDeleted(this.entity, "pending");
-    this.#syncCache();
+    this._syncCache();
     // Both getters share the traversal result. Plugins check visibility on each read.
     if (!this.#getWithDeleted) {
       this.#getWithDeleted = Object.freeze(this.doGet()) as U[];

@@ -83,7 +83,7 @@ export class CustomReference<T extends Entity, U extends Entity, N extends never
   }
 
   get isLoaded(): boolean {
-    const cacheManager = this.#syncCache();
+    const cacheManager = this._syncCache();
     if (this.#isLoaded === true) return true;
     if (this.#isLoaded === cacheManager.epoch) return false;
     if (!this.opts.isLoaded(this.entity)) {
@@ -95,7 +95,7 @@ export class CustomReference<T extends Entity, U extends Entity, N extends never
   }
 
   /** Clears `#isLoaded` when `CacheManager` advances past `#cacheVersion`. */
-  #syncCache(): CacheManager {
+  private _syncCache(): CacheManager {
     const { cacheManager } = getEmInternalApi(this.entity.em);
     const version = cacheManager.versionOf(ANY_WRITE_TARGET_ID);
     if (this.#cacheVersion !== version) {
@@ -121,7 +121,7 @@ export class CustomReference<T extends Entity, U extends Entity, N extends never
         // Sync `#cacheVersion` after `onAnyLoad`. When stale reads are pending, `onAnyLoad` bumps
         // `ANY_WRITE_TARGET_ID`, and the next read would otherwise clear `#isLoaded`.
         cacheManager.onAnyLoad();
-        this.#syncCache();
+        this._syncCache();
         this.#isLoaded = true;
       } else {
         await this.loadPromise;

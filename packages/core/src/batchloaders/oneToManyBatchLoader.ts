@@ -81,7 +81,7 @@ export function oneToManyBatchLoader<T extends Entity, U extends Entity>(
       }
     }
 
-    // V8 over-allocates arrays that grow via `.push()`, and `OneToManyCollection.#buildView` freezes them
+    // V8 over-allocates arrays that grow via `.push()`, and `OneToManyCollection._buildView` freezes them
     // in place, which retains the extra slots. Spread each multi-child list into an exact-sized
     // `PACKED_ELEMENTS` array once per owner so duplicate `parents` share the same trimmed array.
     for (const [ownerId, list] of childrenByOwnerId) {

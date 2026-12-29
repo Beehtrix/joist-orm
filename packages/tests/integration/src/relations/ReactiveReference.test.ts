@@ -568,6 +568,21 @@ describe("ReactiveReference", () => {
     // Then it uses the stored book, instead of loading the author's books and reviews to recalculate it
     expect(a1.transientFields.favoriteBookCalcInvoked).toBe(0);
   });
+
+  it("finishes a forced recalculation that unload interrupts", async () => {
+    // Given an author whose stored favorite book is out of date
+    await insertAuthor({ first_name: "a1" });
+    await insertBook({ author_id: 1, title: "b1" });
+    await insertBookReview({ book_id: 1, rating: 5 });
+    const em = newEntityManager();
+    const a1 = await em.load(Author, "a:1");
+    // And we force a recalculation
+    const recalc = a1.favoriteBook.load({ forceReload: true });
+    // When we unload the reference before the recalculation finishes
+    (a1.favoriteBook as any).unload();
+    // Then the recalculation still finds the author's favorite book
+    expect(await recalc).toMatchEntity({ title: "b1" });
+  });
 });
 
 beforeEach(() => {

@@ -10,14 +10,12 @@ const emptyTargetIds: readonly number[] = [];
  * trigger field that invalidates that target id changes.
  */
 export interface ReactiveCacheable {
-  fieldName: string;
   /**
    * This push cache's target id in `CacheManager.#cachesByTargetId` (not a trigger list).
    *
-   * `LazyRelation.create` sets this from `CacheTargets`. It stays `undefined` only when `getProperties`
-   * creates fake instances before boot finishes.
+   * See `Field.cacheTargetId` for reactive fields, and `LazyRelation.cacheTargetId` for reactive methods.
    */
-  cacheTargetId?: number;
+  readonly cacheTargetId: number;
   resetCache(): void;
 }
 
@@ -106,7 +104,7 @@ export class CacheManager {
 
   /** Registers a push cache target under its `cacheTargetId` so Joist calls `resetCache()` when a trigger field changes. */
   register(target: ReactiveCacheable): void {
-    const targetId = target.cacheTargetId ?? fail(`Missing cache target id for ${target.fieldName}`);
+    const targetId = target.cacheTargetId;
     const set = (this.#cachesByTargetId[targetId] ??= new Set());
     if (!set.size) this.#activeTargets++;
     set.add(target);

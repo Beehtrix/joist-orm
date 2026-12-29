@@ -1,6 +1,7 @@
 import { type EntityMetadata, type Field, getBaseMeta, getMetadata, getMetadataForField } from "src/EntityMetadata.ts";
 import { getLazyFields } from "src/getProperties.ts";
 import type { ReactiveTarget } from "src/reactivity/reactiveHints.ts";
+import { fail } from "src/utils.ts";
 
 /**
  * Reserved target id for pull caches that reset on every write.
@@ -17,6 +18,15 @@ let maxCacheTargetCount = 0;
 /** Returns the size of `CacheManager`'s version-counter array. */
 export function getCacheTargetCount(): number {
   return maxCacheTargetCount;
+}
+
+/**
+ * Returns the `cacheTargetId` that `CacheTargets.install` stored on a `Field` or a `LazyRelation`.
+ *
+ * Throws if a caller reads a cache before `install` runs. Without a target id, writes could never reset that cache.
+ */
+export function requireCacheTargetId(source: { cacheTargetId?: number }, fieldName: string): number {
+  return source.cacheTargetId ?? fail(`Missing cache target id for ${fieldName}`);
 }
 
 /**
@@ -125,7 +135,7 @@ export class CacheTargets {
     }
   }
 
-  /** Expands transitive chains across derived targets, then installs trigger lists onto metadata and factories. */
+  /** Stores the target ids and trigger lists, so `CacheManager` knows which caches each write invalidates. */
   install(metas: EntityMetadata[]): void {
     for (const [field, targetIds] of this.#direct) {
       // Expand transitive dependencies across derived fields so a write resets downstream caches
@@ -142,10 +152,13 @@ export class CacheTargets {
     }
 
     for (const meta of metas) {
-      // Each subtype has its own factories, i.e. SmallPublisher and LargePublisher both get Publisher's target id.
+      // Each subtype has its own `LazyRelation`s and its own `Field` copies in `allFields`, so set the id on each copy.
+      // I.e. SmallPublisher and LargePublisher both get Publisher's target id.
       const names = this.#targetIdsByFamily.get(getBaseMeta(meta));
       if (names) {
         for (const [name, lazy] of getLazyFields(meta)) {
+          // Set every target's id, although only reactive properties and methods read it from here;
+          // see `LazyRelation.cacheTargetId`.
           const targetId = names.get(name);
           if (targetId !== undefined) lazy.cacheTargetId = targetId;
         }
@@ -154,6 +167,8 @@ export class CacheTargets {
       const overwrite = new Set<number>();
       const deletion = new Set<number>();
       for (const field of Object.values(meta.allFields)) {
+        const targetId = names?.get(field.fieldName);
+        if (targetId !== undefined) field.cacheTargetId = targetId;
         const own = field.downstreamCacheTargetIds ?? [];
         const fk = field.kind === "m2o" || field.kind === "poly";
         // Refresh replaces unread columns without comparing them, so any stored value except the id may change.
