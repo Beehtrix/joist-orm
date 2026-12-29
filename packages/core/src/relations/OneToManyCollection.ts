@@ -1,6 +1,5 @@
 import { getDbId } from "src/BaseEntity.ts";
 import { oneToManyBatchLoader } from "src/batchloaders/oneToManyBatchLoader.ts";
-import type { ReactiveCacheable } from "src/CacheManager.ts";
 import { oneToManyFindDataLoader } from "src/dataloaders/oneToManyFindDataLoader.ts";
 import { hasVisibilityHook, sameEntityForField } from "src/EntityManager.ts";
 import { getStoredField, isSoftDeleted } from "src/fields.ts";
@@ -27,7 +26,7 @@ import { type ManyToOneReferenceImpl } from "src/relations/ManyToOneReference.ts
 import type { RelationT, RelationU } from "src/relations/RelationSymbols.ts";
 import { VisibleMembersCache, filterVisible, replaceVisible } from "src/relations/relationVisibility.ts";
 import { runInTrustedContext } from "src/trusted.ts";
-import { compareValues } from "src/utils.ts";
+import { compareValues, fail } from "src/utils.ts";
 
 /** An alias for creating `OneToManyCollection`s. */
 export function hasMany<T extends Entity, U extends Entity>(): Collection<T, U> {
@@ -40,17 +39,19 @@ export function hasMany<T extends Entity, U extends Entity>(): Collection<T, U> 
 
 export class OneToManyCollection<T extends Entity, U extends Entity>
   extends AbstractRelationImpl<T, U[]>
-  implements Collection<T, U>, ReactiveCacheable
+  implements Collection<T, U>
 {
   cacheTargetId?: number;
   readonly #field: OneToManyField;
   #state: O2MState<T, U>;
   #loadPromise: any;
   // Constantly filtering+sorting our `.get` values can be surprisingly expensive if called
-  // when processing many entities/writing code that calls it repeatedly, so we cache it
-  // both the "without deleted" default (`getSorted`) and "all deleted" (`allSorted`).
+  // when processing many entities/writing code that calls it repeatedly, so we cache
+  // both the "without deleted" default (`getSorted`) and "with deleted" (`allSorted`).
   #getSorted: U[] | undefined;
   #allSorted: U[] | undefined;
+  // Matches CacheManager's version when we cached `#getSorted` and `#allSorted` (-1 before the first sync).
+  #cacheVersion = -1;
 
   constructor(entity: T, field: OneToManyField) {
     super(entity);
@@ -115,7 +116,7 @@ export class OneToManyCollection<T extends Entity, U extends Entity>
     return this.#state.isLoaded;
   }
 
-  resetCache(): void {
+  #resetCache(): void {
     this.#getSorted = undefined;
     this.#allSorted = undefined;
   }
@@ -140,25 +141,38 @@ export class OneToManyCollection<T extends Entity, U extends Entity>
   // todo: this only be a readonly U[]
   get get(): U[] {
     ensureNotDeleted(this.entity, "pending");
-    if (this.#getSorted !== undefined) return this.#getSorted;
-    this.#getSorted = Object.freeze(this._filterDeleted(this.#state.doGet(), { withDeleted: false })) as U[];
-    this._registerCache();
-    return this.#getSorted;
+    const version = this.#currentVersion();
+    if (this.#cacheVersion === version && this.#getSorted !== undefined) return this.#getSorted;
+    return this.#loadSorted(false, version);
   }
 
   get getWithDeleted(): U[] {
     ensureNotDeleted(this.entity, "pending");
-    if (this.#allSorted !== undefined) return this.#allSorted;
-    this.#allSorted = Object.freeze(this._filterDeleted(this.#state.doGet(), { withDeleted: true })) as U[];
-    this._registerCache();
-    return this.#allSorted;
+    const version = this.#currentVersion();
+    if (this.#cacheVersion === version && this.#allSorted !== undefined) return this.#allSorted;
+    return this.#loadSorted(true, version);
   }
 
-  private _registerCache(): void {
-    const { cacheManager } = getEmInternalApi(this.entity.em);
-    // Collections with a sync-derived or custom `orderBy` have no target id and fall back to any-write invalidation.
-    if (this.cacheTargetId !== undefined) cacheManager.register(this);
-    else cacheManager.registerAnyWrite(this);
+  /** Returns the current `CacheManager` version for this collection's target id. */
+  #currentVersion(): number {
+    const targetId = this.cacheTargetId ?? fail(`Missing cache target id for ${this.fieldName}`);
+    return getEmInternalApi(this.entity.em).cacheManager.versionOf(targetId);
+  }
+
+  /** Syncs the cached snapshots to `version`, sorts the requested view, and caches it unless sorting mutated state. */
+  #loadSorted(withDeleted: boolean, version: number): U[] {
+    if (this.#cacheVersion !== version) {
+      this.#resetCache();
+      this.#cacheVersion = version;
+    }
+    const sorted = Object.freeze(this._filterDeleted(this.#state.doGet(), { withDeleted })) as U[];
+    // A custom `orderBy` getter can mutate entities while sorting (and even trigger a re-entrant read).
+    // Skip caching if the version changed so we never store a stale snapshot.
+    if (this.#currentVersion() === version) {
+      if (withDeleted) this.#allSorted = sorted;
+      else this.#getSorted = sorted;
+    }
+    return sorted;
   }
 
   set(values: readonly U[]): void {
@@ -203,7 +217,7 @@ export class OneToManyCollection<T extends Entity, U extends Entity>
 
   /** @internal */
   registerAsMutated(): void {
-    this.resetCache();
+    this.#resetCache();
     getEmInternalApi(this.entity.em).mutatedCollections.add(this);
   }
 
@@ -236,7 +250,7 @@ export class OneToManyCollection<T extends Entity, U extends Entity>
       }
     });
     this.#state = new O2MLoadedState<T, U>(this, [], false);
-    this.resetCache();
+    this.#resetCache();
   }
 
   // These are public to our internal implementation but not exposed in the Collection API
